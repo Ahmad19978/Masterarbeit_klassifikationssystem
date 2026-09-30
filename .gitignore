@@ -1,0 +1,34 @@
+# Python environment
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# VS Code
+.vscode/
+
+# Secrets
+.env
+.env.*
+*.key
+*.pem
+
+# MIMIC / clinical data
+data/
+
+# Models and checkpoints
+models/
+checkpoints/
+outputs/
+
+# Large training artifacts
+*.bin
+*.safetensors
+*.pt
+*.pth
+
+# Logs
+*.log
