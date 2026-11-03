@@ -1,8 +1,19 @@
+import csv
 import json
-import torch
+import re
 from pathlib import Path
-from collections import Counter
-from transformers import AutoTokenizer, AutoModelForCausalLM
+
+import torch
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    precision_recall_fscore_support,
+)
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    BitsAndBytesConfig,
+)
 
 MODEL_NAME = "mistralai/Mistral-7B-Instruct-v0.3"
 
@@ -10,90 +21,256 @@ BASE_DIR = Path(__file__).resolve().parents[1]
 PROCESSED_DIR = BASE_DIR / "data" / "processed"
 
 test_path = PROCESSED_DIR / "test_top20.jsonl"
-train_path = PROCESSED_DIR / "train_top20.jsonl"
+label_path = PROCESSED_DIR / "top20_diagnoses.json"
 
-def load_records(path, limit=None):
+metrics_path = PROCESSED_DIR / "base_llm_metrics.json"
+predictions_path = PROCESSED_DIR / "base_llm_predictions.csv"
+
+MAX_INPUT_LENGTH = 1024
+MAX_NEW_TOKENS = 16
+
+SYSTEM_PROMPT = (
+    "You are a medical diagnosis classifier. "
+    "Choose exactly one ICD-9 code from the provided diagnosis list. "
+    "Use only the clinical information provided. "
+    "Return only the ICD-9 code and no explanation."
+)
+
+
+def load_records(path):
     records = []
+
     with open(path, "r", encoding="utf-8") as f:
-        for i, line in enumerate(f):
+        for line in f:
             records.append(json.loads(line))
-            if limit is not None and i + 1 >= limit:
-                break
+
     return records
 
-train_records = load_records(train_path)
 
-labels = sorted(list(set(r["output"] for r in train_records)))
+with open(label_path, "r", encoding="utf-8") as f:
+    top20_metadata = json.load(f)
 
-label_list = "\n".join([f"- {label}" for label in labels])
+labels = [item["icd9_code"] for item in top20_metadata]
+label_names = [
+    f"{item['icd9_code']} | {item['diagnosis']}"
+    for item in top20_metadata
+]
 
-print("Labels:")
-print(label_list)
+diagnosis_list = "\n".join(
+    f"- {item['icd9_code']}: {item['diagnosis']}"
+    for item in top20_metadata
+)
 
-print("\nLoading model...")
+test_records = load_records(test_path)
+
+if not test_records:
+    raise ValueError("No test records found.")
+
+
+def build_messages(record):
+    user_prompt = f"""Diagnosis list:
+{diagnosis_list}
+
+Clinical information:
+{record["input"]}
+
+Answer:"""
+
+    return [
+        {
+            "role": "system",
+            "content": SYSTEM_PROMPT,
+        },
+        {
+            "role": "user",
+            "content": user_prompt,
+        },
+    ]
+
+
+def normalize_prediction(raw_prediction):
+    cleaned = raw_prediction.strip()
+    first_line = cleaned.splitlines()[0].strip() if cleaned else ""
+
+    if first_line in labels:
+        return first_line, True
+
+    for code in sorted(labels, key=len, reverse=True):
+        pattern = rf"(?<![A-Za-z0-9]){re.escape(code)}(?![A-Za-z0-9])"
+
+        if re.search(pattern, cleaned):
+            return code, False
+
+    return "INVALID", False
+
+
+def compute_metrics(y_true, y_pred):
+    accuracy = accuracy_score(y_true, y_pred)
+
+    macro_precision, macro_recall, macro_f1, _ = (
+        precision_recall_fscore_support(
+            y_true,
+            y_pred,
+            labels=labels,
+            average="macro",
+            zero_division=0,
+        )
+    )
+
+    _, _, weighted_f1, _ = precision_recall_fscore_support(
+        y_true,
+        y_pred,
+        labels=labels,
+        average="weighted",
+        zero_division=0,
+    )
+
+    return {
+        "accuracy": accuracy,
+        "macro_precision": macro_precision,
+        "macro_recall": macro_recall,
+        "macro_f1": macro_f1,
+        "weighted_f1": weighted_f1,
+    }
+
+
+print("Loading 4-bit base model...")
 
 tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+tokenizer.pad_token = tokenizer.eos_token
+
+bnb_config = BitsAndBytesConfig(
+    load_in_4bit=True,
+    bnb_4bit_quant_type="nf4",
+    bnb_4bit_compute_dtype=torch.bfloat16,
+    bnb_4bit_use_double_quant=True,
+)
 
 model = AutoModelForCausalLM.from_pretrained(
     MODEL_NAME,
-    dtype=torch.float16,
-    device_map="auto"
+    quantization_config=bnb_config,
+    device_map="auto",
 )
 
-print("Model loaded.")
+model.eval()
 
-test_records = load_records(test_path, limit=20)
+y_true = []
+y_pred = []
+prediction_rows = []
+strict_matches = 0
+invalid_predictions = 0
 
-correct = 0
+print(f"Evaluating {len(test_records)} test cases...")
 
-for idx, sample in enumerate(test_records):
-    prompt = f"""
-You are a medical diagnosis classifier.
+for idx, record in enumerate(test_records):
+    messages = build_messages(record)
 
-Choose exactly one diagnosis from the following list.
-Return only the diagnosis name. Do not explain.
-
-Diagnosis list:
-{label_list}
-
-Clinical information:
-{sample["input"]}
-
-Answer:
-"""
-
-    messages = [{"role": "user", "content": prompt}]
-
-    text = tokenizer.apply_chat_template(
+    formatted_prompt = tokenizer.apply_chat_template(
         messages,
         tokenize=False,
-        add_generation_prompt=True
+        add_generation_prompt=True,
     )
 
-    inputs = tokenizer(text, return_tensors="pt").to(model.device)
+    inputs = tokenizer(
+        formatted_prompt,
+        return_tensors="pt",
+        truncation=True,
+        max_length=MAX_INPUT_LENGTH,
+    ).to(model.device)
 
-    outputs = model.generate(
-        **inputs,
-        max_new_tokens=60,
-        do_sample=False,
-        pad_token_id=tokenizer.eos_token_id
+    with torch.no_grad():
+        outputs = model.generate(
+            **inputs,
+            max_new_tokens=MAX_NEW_TOKENS,
+            do_sample=False,
+            pad_token_id=tokenizer.eos_token_id,
+            eos_token_id=tokenizer.eos_token_id,
+        )
+
+    generated_tokens = outputs[0][inputs["input_ids"].shape[-1]:]
+    raw_prediction = tokenizer.decode(
+        generated_tokens,
+        skip_special_tokens=True,
+    ).strip()
+
+    predicted_code, strict_match = normalize_prediction(raw_prediction)
+    true_code = record["icd9_code"]
+
+    if strict_match:
+        strict_matches += 1
+
+    if predicted_code == "INVALID":
+        invalid_predictions += 1
+
+    y_true.append(true_code)
+    y_pred.append(predicted_code)
+
+    prediction_rows.append(
+        {
+            "subject_id": record["subject_id"],
+            "hadm_id": record["hadm_id"],
+            "true_icd9_code": true_code,
+            "predicted_icd9_code": predicted_code,
+            "raw_prediction": raw_prediction,
+            "diagnosis": record["diagnosis"],
+            "correct": true_code == predicted_code,
+            "strict_output": strict_match,
+        }
     )
 
-    decoded = tokenizer.decode(outputs[0], skip_special_tokens=True)
+    if (idx + 1) % 50 == 0 or idx + 1 == len(test_records):
+        current_accuracy = accuracy_score(y_true, y_pred)
+        print(
+            f"{idx + 1}/{len(test_records)} "
+            f"accuracy so far: {current_accuracy:.4f}"
+        )
 
-    prediction = decoded.split("Answer:")[-1].strip().split("\n")[0].strip()
+metrics = compute_metrics(y_true, y_pred)
+metrics["strict_output_rate"] = strict_matches / len(test_records)
+metrics["invalid_predictions"] = invalid_predictions
+metrics["n_test_samples"] = len(test_records)
+metrics["model"] = MODEL_NAME
+metrics["quantization"] = "4-bit NF4"
+metrics["max_input_length"] = MAX_INPUT_LENGTH
 
-    is_correct = prediction == sample["output"]
+with open(metrics_path, "w", encoding="utf-8") as f:
+    json.dump(metrics, f, indent=2)
 
-    if is_correct:
-        correct += 1
+with open(
+    predictions_path,
+    "w",
+    encoding="utf-8",
+    newline="",
+) as f:
+    writer = csv.DictWriter(
+        f,
+        fieldnames=prediction_rows[0].keys(),
+    )
+    writer.writeheader()
+    writer.writerows(prediction_rows)
 
-    print("\n" + "=" * 60)
-    print("CASE", idx + 1)
-    print("=" * 60)
-    print("TRUE:", sample["output"])
-    print("PRED:", prediction)
-    print("CORRECT:", is_correct)
+print("\n====================")
+print("BASE LLM TEST METRICS")
+print("====================")
+for name, value in metrics.items():
+    if isinstance(value, float):
+        print(f"{name}: {value:.4f}")
+    else:
+        print(f"{name}: {value}")
 
-print("\nMini accuracy:")
-print(correct / len(test_records))
+print("\n====================")
+print("CLASSIFICATION REPORT")
+print("====================")
+print(
+    classification_report(
+        y_true,
+        y_pred,
+        labels=labels,
+        target_names=label_names,
+        zero_division=0,
+    )
+)
+
+print("\nSaved:")
+print(metrics_path)
+print(predictions_path)
