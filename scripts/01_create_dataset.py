@@ -1,15 +1,20 @@
+import json
 import re
-import pandas as pd
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parents[1]
+import pandas as pd
 
+BASE_DIR = Path(__file__).resolve().parents[1]
 RAW_DIR = BASE_DIR / "data" / "raw"
 PROCESSED_DIR = BASE_DIR / "data" / "processed"
+
+PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
 
 notes_path = RAW_DIR / "NOTEEVENTS.csv.gz"
 diagnoses_path = RAW_DIR / "DIAGNOSES_ICD.csv.gz"
 icd_dict_path = RAW_DIR / "D_ICD_DIAGNOSES.csv.gz"
+output_path = PROCESSED_DIR / "diagnosis_dataset.jsonl"
+
 
 def extract_section(text, start_section, end_sections):
     pattern = (
@@ -18,10 +23,13 @@ def extract_section(text, start_section, end_sections):
         + "|".join(end_sections)
         + r")\s*:|\Z)"
     )
+
     match = re.search(pattern, text, flags=re.IGNORECASE | re.DOTALL)
     if match:
         return match.group(1).strip()
+
     return ""
+
 
 section_names = [
     "Chief Complaint",
@@ -40,87 +48,84 @@ section_names = [
     "Discharge Diagnosis",
     "Discharge Condition",
     "Discharge Instructions",
-    "Followup Instructions"
+    "Followup Instructions",
 ]
 
 print("Loading discharge summaries...")
 
 notes = pd.read_csv(
     notes_path,
-    usecols=["SUBJECT_ID", "HADM_ID", "CATEGORY", "DESCRIPTION", "TEXT"]
+    usecols=["SUBJECT_ID", "HADM_ID", "CATEGORY", "DESCRIPTION", "TEXT"],
 )
 
+notes = notes.dropna(subset=["TEXT"])
+
 discharge_notes = notes[
-    (notes["CATEGORY"] == "Discharge summary") &
-    (notes["DESCRIPTION"] == "Report") &
-    (~notes["TEXT"].str.contains("ADDENDUM", case=False, na=False))
-]
+    (notes["CATEGORY"] == "Discharge summary")
+    & (notes["DESCRIPTION"] == "Report")
+].copy()
 
 print("Discharge summaries:", len(discharge_notes))
+
 print("Loading ICD labels...")
 
 diagnoses = pd.read_csv(
     diagnoses_path,
-    usecols=["SUBJECT_ID", "HADM_ID", "SEQ_NUM", "ICD9_CODE"]
+    usecols=["SUBJECT_ID", "HADM_ID", "SEQ_NUM", "ICD9_CODE"],
 )
 
 icd_dict = pd.read_csv(
     icd_dict_path,
-    usecols=["ICD9_CODE", "LONG_TITLE"]
+    usecols=["ICD9_CODE", "LONG_TITLE"],
 )
 
 diagnoses_with_titles = diagnoses.merge(
     icd_dict,
     on="ICD9_CODE",
-    how="left"
+    how="left",
 )
 
 main_diagnoses = diagnoses_with_titles[
     diagnoses_with_titles["SEQ_NUM"] == 1
-]
+].copy()
 
 dataset = discharge_notes.merge(
-    main_diagnoses[["SUBJECT_ID", "HADM_ID", "ICD9_CODE", "LONG_TITLE"]],
+    main_diagnoses[
+        ["SUBJECT_ID", "HADM_ID", "ICD9_CODE", "LONG_TITLE"]
+    ],
     on=["SUBJECT_ID", "HADM_ID"],
-    how="inner"
+    how="inner",
 )
 
-dataset = dataset.dropna(subset=["LONG_TITLE"])
+dataset = dataset.dropna(
+    subset=["SUBJECT_ID", "HADM_ID", "ICD9_CODE", "LONG_TITLE", "TEXT"]
+)
+
 print("Merged dataset:", len(dataset))
-
-sample_text = dataset.iloc[0]["TEXT"]
-
-print("\n====================")
-print("CHIEF COMPLAINT")
-print("====================")
-print(extract_section(sample_text, "Chief Complaint", section_names))
-
-print("\n====================")
-print("HPI")
-print("====================")
-print(extract_section(sample_text, "History of Present Illness", section_names)[:1000])
-
-print("\n====================")
-print("PMH")
-print("====================")
-print(extract_section(sample_text, "Past Medical History", section_names)[:1000])
-
-print("\n====================")
-print("LABEL")
-print("====================")
-print(dataset.iloc[0]["LONG_TITLE"])
-
-import json
 
 records = []
 
 for _, row in dataset.iterrows():
     text = row["TEXT"]
-    chief_complaint = extract_section(text, "Chief Complaint", section_names)
-    hpi = extract_section(text, "History of Present Illness", section_names)
-    pmh = extract_section(text, "Past Medical History", section_names)
 
-    if len(chief_complaint) == 0 or len(hpi) == 0:
+    chief_complaint = extract_section(
+        text,
+        "Chief Complaint",
+        section_names,
+    )
+    hpi = extract_section(
+        text,
+        "History of Present Illness",
+        section_names,
+    )
+    pmh = extract_section(
+        text,
+        "Past Medical History",
+        section_names,
+    )
+
+    # Chief Complaint and HPI are required for the classification input.
+    if not chief_complaint or not hpi:
         continue
 
     input_text = f"""Chief Complaint:
@@ -133,23 +138,40 @@ Past Medical History:
 {pmh}
 """
 
-    output_text = row["LONG_TITLE"]
+    diagnosis = str(row["LONG_TITLE"]).strip()
+    icd9_code = str(row["ICD9_CODE"]).strip()
 
-    records.append({
-        "instruction": "Predict the most likely main diagnosis using only the provided clinical information.",
-        "input": input_text,
-        "output": output_text
-    })
-
-output_path = PROCESSED_DIR / "diagnosis_dataset.jsonl"
+    records.append(
+        {
+            "subject_id": int(row["SUBJECT_ID"]),
+            "hadm_id": int(row["HADM_ID"]),
+            "icd9_code": icd9_code,
+            "diagnosis": diagnosis,
+            "instruction": (
+                "Predict the most likely main diagnosis using only "
+                "the provided clinical information."
+            ),
+            "input": input_text,
+            "output": diagnosis,
+        }
+    )
 
 with open(output_path, "w", encoding="utf-8") as f:
     for record in records:
-        f.write(json.dumps(record) + "\n")
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-print("\nSaved JSONL dataset:")
+print("\nSaved dataset:")
 print(output_path)
-print("Number of records:")
-print(len(records))
-print("\nFirst JSONL example:")
-print(records[0])
+print("Number of records:", len(records))
+print("Unique patients:", len({r["subject_id"] for r in records}))
+
+if records:
+    print("\nFirst record metadata:")
+    print(
+        {
+            "subject_id": records[0]["subject_id"],
+            "hadm_id": records[0]["hadm_id"],
+            "icd9_code": records[0]["icd9_code"],
+            "diagnosis": records[0]["diagnosis"],
+        }
+    )
